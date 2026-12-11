@@ -127,6 +127,76 @@ async function fetchSerialNumbersForItem(itemId) {
   return serials;
 }
 
+// Zoho's item->serials endpoint only returns serials currently IN STOCK.
+// Serials that have been sold (invoiced) disappear from it, but they are still
+// recorded on the invoice line items. So we also index serials from invoices.
+// Invoice details are cached by last_modified_time so rebuilds only re-fetch
+// invoices that are new or changed.
+
+const invoiceSerialCache = new Map(); // invoice_id -> { lm, entries: [{serial, itemId, itemName, source}] }
+
+async function zohoFetchWithBackoff(pathAndQuery) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const result = await zohoFetch(pathAndQuery);
+    const throttled = result.status === 429 || (result.body && result.body.code === 45);
+    if (!throttled) return result;
+    await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+  }
+  return zohoFetch(pathAndQuery);
+}
+
+async function fetchAllInvoiceSummaries() {
+  const invoices = [];
+  for (let page = 1; ; page++) {
+    const qs = 'organization_id=' + encodeURIComponent(ZOHO_ORG_ID) + '&page=' + page + '&per_page=200';
+    const result = await zohoFetchWithBackoff('/books/v3/invoices?' + qs);
+    if (!result.ok) throw new Error('Invoice list fetch failed: HTTP ' + result.status);
+    invoices.push(...((result.body && result.body.invoices) || []));
+    if (!(result.body && result.body.page_context && result.body.page_context.has_more_page)) break;
+  }
+  return invoices;
+}
+
+async function indexInvoiceSerials(nextIndex) {
+  const summaries = (await fetchAllInvoiceSummaries()).filter(inv => inv.status !== 'void');
+  const live = new Set(summaries.map(inv => inv.invoice_id));
+  for (const id of invoiceSerialCache.keys()) if (!live.has(id)) invoiceSerialCache.delete(id);
+
+  const todo = summaries.filter(inv => {
+    const c = invoiceSerialCache.get(inv.invoice_id);
+    return !c || c.lm !== inv.last_modified_time;
+  });
+
+  let cursor = 0;
+  async function worker() {
+    while (cursor < todo.length) {
+      const inv = todo[cursor++];
+      try {
+        const qs = 'organization_id=' + encodeURIComponent(ZOHO_ORG_ID);
+        const d = await zohoFetchWithBackoff('/books/v3/invoices/' + inv.invoice_id + '?' + qs);
+        if (!d.ok) throw new Error('HTTP ' + d.status);
+        const entries = [];
+        for (const line of (d.body.invoice.line_items || [])) {
+          for (const sn of (line.serial_numbers || [])) {
+            entries.push({ serial: sn, itemId: line.item_id, itemName: line.name, source: 'invoice ' + inv.invoice_number });
+          }
+        }
+        invoiceSerialCache.set(inv.invoice_id, { lm: inv.last_modified_time, entries });
+      } catch (e) {
+        console.log('Invoice fetch failed for ' + inv.invoice_number + ': ' + e.message);
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker()]);
+
+  for (const c of invoiceSerialCache.values()) {
+    for (const e of c.entries) {
+      if (e.itemId) nextIndex.set(e.serial.toLowerCase(), { itemId: e.itemId, itemName: e.itemName, serialNumber: e.serial, source: e.source });
+    }
+  }
+  return invoiceSerialCache.size;
+}
+
 async function buildSerialIndex() {
   if (serialIndexBuilding) return;
   if (!CLIENT_ID || !CLIENT_SECRET || !ZOHO_REFRESH_TOKEN || !ZOHO_ORG_ID) {
@@ -138,6 +208,16 @@ async function buildSerialIndex() {
   const nextIndex = new Map();
 
   try {
+    // 1) Serials recorded on invoices (covers sold items).
+    let invoiceCount = 0;
+    try {
+      invoiceCount = await indexInvoiceSerials(nextIndex);
+    } catch (e) {
+      console.log('Invoice serial indexing failed: ' + e.message);
+    }
+
+    // 2) Serials currently in stock (Inventory API). Applied last so current
+    //    stock data wins if a serial appears in both (e.g. sold then returned).
     const allItems = await fetchAllBooksItems();
     const trackedItems = allItems.filter(it => it.track_serial_number);
 
@@ -150,6 +230,7 @@ async function buildSerialIndex() {
             itemId: item.item_id,
             itemName: item.name,
             serialNumber: s.serialnumber,
+            source: 'stock',
           });
         }
       } catch (e) {
@@ -159,7 +240,7 @@ async function buildSerialIndex() {
 
     serialIndex = nextIndex;
     serialIndexBuiltAt = Date.now();
-    console.log('Serial number index built: ' + serialIndex.size + ' serials across ' + trackedItems.length + ' items.');
+    console.log('Serial number index built: ' + serialIndex.size + ' serials (' + trackedItems.length + ' tracked items, ' + invoiceCount + ' invoices).');
   } catch (e) {
     console.log('Serial number index build failed: ' + e.message);
   } finally {
