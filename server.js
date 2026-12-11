@@ -9,7 +9,6 @@ const {
   CLIENT_ID,
   CLIENT_SECRET,
   ZOHO_REFRESH_TOKEN,
-  INVENTORY_REFRESH_TOKEN,
   ZOHO_ORG_ID,
   ZOHO_DATA_CENTER = 'zohoapis.com',
 } = process.env;
@@ -82,61 +81,8 @@ async function zohoFetch(pathAndQuery, allowRetry = true) {
   return { ok: res.ok, status: res.status, body };
 }
 
-// --- Inventory API (separate OAuth scope, used only for serial number lookups) ---
-
-let cachedInventoryToken = null;
-let cachedInventoryTokenExpiry = 0;
-
-async function getInventoryAccessToken() {
-  if (cachedInventoryToken && Date.now() < cachedInventoryTokenExpiry) {
-    return cachedInventoryToken;
-  }
-  if (!CLIENT_ID || !CLIENT_SECRET || !INVENTORY_REFRESH_TOKEN) {
-    const err = new Error('Server is missing CLIENT_ID, CLIENT_SECRET, or INVENTORY_REFRESH_TOKEN environment variables.');
-    err.isConfigError = true;
-    throw err;
-  }
-
-  const accountsDomain = ACCOUNTS_DOMAIN[ZOHO_DATA_CENTER] || 'accounts.zoho.com';
-  const params = new URLSearchParams({
-    refresh_token: INVENTORY_REFRESH_TOKEN,
-    client_id: CLIENT_ID,
-    client_secret: CLIENT_SECRET,
-    grant_type: 'refresh_token',
-  });
-
-  const res = await fetch('https://' + accountsDomain + '/oauth/v2/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: params,
-  });
-  const body = await res.json().catch(() => null);
-
-  if (!res.ok || !body || !body.access_token) {
-    const msg = (body && (body.error || body.message)) || ('HTTP ' + res.status);
-    throw new Error('Zoho Inventory token refresh failed: ' + msg);
-  }
-
-  cachedInventoryToken = body.access_token;
-  cachedInventoryTokenExpiry = Date.now() + (Math.max(body.expires_in - 120, 60)) * 1000;
-  return cachedInventoryToken;
-}
-
-async function inventoryFetch(pathAndQuery, allowRetry = true) {
-  const token = await getInventoryAccessToken();
-  const res = await fetch('https://www.' + ZOHO_DATA_CENTER + pathAndQuery, {
-    headers: { Authorization: 'Zoho-oauthtoken ' + token },
-  });
-  const body = await res.json().catch(() => null);
-
-  if ((res.status === 401 || res.status === 403) && allowRetry) {
-    cachedInventoryToken = null;
-    cachedInventoryTokenExpiry = 0;
-    return inventoryFetch(pathAndQuery, false);
-  }
-
-  return { ok: res.ok, status: res.status, body };
-}
+// Books and Inventory share the single OAuth token (scopes: ZohoBooks + ZohoInventory).
+const inventoryFetch = zohoFetch;
 
 // --- Serial number index ---
 // Zoho has no "find item by serial number" endpoint - only "list serial
@@ -155,7 +101,7 @@ async function fetchAllBooksItems() {
   for (;;) {
     const qs = 'organization_id=' + encodeURIComponent(ZOHO_ORG_ID) + '&page=' + page + '&per_page=200';
     const result = await zohoFetch('/books/v3/items?' + qs);
-    if (!result.ok) break;
+    if (!result.ok) throw new Error('Books items fetch failed: HTTP ' + result.status);
     const pageItems = (result.body && result.body.items) || [];
     items.push(...pageItems);
     const hasMore = result.body && result.body.page_context && result.body.page_context.has_more_page;
@@ -171,7 +117,7 @@ async function fetchSerialNumbersForItem(itemId) {
   for (;;) {
     const qs = 'organization_id=' + encodeURIComponent(ZOHO_ORG_ID) + '&item_id=' + itemId + '&page=' + page + '&per_page=200';
     const result = await inventoryFetch('/inventory/v1/items/serialnumbers?' + qs);
-    if (!result.ok) break;
+    if (!result.ok) throw new Error('HTTP ' + result.status + ' ' + ((result.body && result.body.message) || ''));
     const pageSerials = (result.body && result.body.serial_numbers) || [];
     serials.push(...pageSerials);
     const hasMore = result.body && result.body.page_context && result.body.page_context.has_more_page;
@@ -183,8 +129,8 @@ async function fetchSerialNumbersForItem(itemId) {
 
 async function buildSerialIndex() {
   if (serialIndexBuilding) return;
-  if (!CLIENT_ID || !CLIENT_SECRET || !INVENTORY_REFRESH_TOKEN || !ZOHO_ORG_ID) {
-    console.log('Serial number index skipped: INVENTORY_REFRESH_TOKEN not configured.');
+  if (!CLIENT_ID || !CLIENT_SECRET || !ZOHO_REFRESH_TOKEN || !ZOHO_ORG_ID) {
+    console.log('Serial number index skipped: ZOHO_REFRESH_TOKEN not configured.');
     return;
   }
 
